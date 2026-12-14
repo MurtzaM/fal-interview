@@ -1,3 +1,6 @@
+# demo files for testing
+hello_world.py
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

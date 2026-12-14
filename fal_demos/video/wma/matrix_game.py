@@ -383,6 +383,7 @@ class WorldSession:
     def __init__(self, engine: Engine, session: Any) -> None:
         self.engine = engine
         self.session = session
+        self.session_id = getattr(session, "id", "unknown")
         self.loop = asyncio.get_running_loop()
         self.keys = fal.wma.KeyState(KEY_ORDER, KEY_CONFLICTS)
         # One chunk of frames. A full queue pauses generation, which limits latency.
@@ -454,34 +455,48 @@ class WorldSession:
 
     def run(self) -> None:
         scene, ack = 0, None
+        stage = "world initialization"
         try:
             with self.engine.torch.no_grad():
                 while not self.stop.is_set():
                     world = self.engine.new_world(scene)
                     if ack is not None:
+                        stage = "session acknowledgment"
                         self.session.send(ack(scene=scene).model_dump())
                     while not self.stop.is_set():
+                        stage = "control polling"
                         restart = self.take_restart()
                         if restart is not None:
                             scene = scene if restart[0] is None else restart[0]
                             ack = restart[1]
                             break
                         if world.finished:
+                            stage = "stream completion"
                             self.finish()
                             return
+                        stage = "model inference"
                         frames = self.engine.step(world, self.keys.sample())
                         for frame in frames:
+                            stage = "frame delivery"
                             with self.lock:
                                 if self.restart is not None:
                                     break
                             if not self.push(frame):
                                 return
+                            stage = "billing"
                             try:
                                 self.session.add_billable_units(1)
                             except RuntimeError:
                                 return  # Billing is final, so the session is closing.
+                    stage = "world initialization"
         except Exception:
-            logger.exception("generation failed")
+            logger.exception(
+                "Matrix Game generation failed during %s "
+                "(session_id=%s, scene=%s)",
+                stage,
+                self.session_id,
+                scene,
+            )
             self.session.send({"type": "error", "error": "generation failed"})
             self.loop.call_soon_threadsafe(self.end_session)
 
@@ -555,19 +570,50 @@ class MatrixGameApp(
     realtime_contract = CONTRACT
 
     def setup(self) -> None:
-        self.engine = Engine()
-        self.engine.load()
-        # Warm the caches and decoder before the first session.
-        world = self.engine.new_world(0)
-        with self.engine.torch.no_grad():
-            self.engine.step(world, {key: False for key in KEY_ORDER})
-        self.slot = fal.wma.SessionSlot()
+        logger.info("Starting Matrix Game model initialization")
+        try:
+            self.engine = Engine()
+            self.engine.load()
+            # Warm the caches and decoder before the first session.
+            world = self.engine.new_world(0)
+            with self.engine.torch.no_grad():
+                self.engine.step(world, {key: False for key in KEY_ORDER})
+            self.slot = fal.wma.SessionSlot()
+        except Exception:
+            logger.exception("Matrix Game model initialization failed")
+            raise
+        logger.info("Matrix Game model initialization succeeded")
 
     async def create_backend(self, session):
-        from aiortc import RTCConfiguration
+        session_id = getattr(session, "id", "unknown")
+        logger.info("Creating Matrix Game session (session_id=%s)", session_id)
+        stage = "loading WebRTC configuration"
+        try:
+            from aiortc import RTCConfiguration
+        except Exception:
+            logger.exception(
+                "Matrix Game session creation failed during %s (session_id=%s)",
+                stage,
+                session_id,
+            )
+            raise
 
         # One session at a time: the KV caches belong to the runner, not the session.
-        if not self.slot.try_acquire():
+        try:
+            slot_acquired = self.slot.try_acquire()
+        except Exception:
+            logger.exception(
+                "Matrix Game session creation failed during slot acquisition "
+                "(session_id=%s)",
+                session_id,
+            )
+            raise
+        if not slot_acquired:
+            logger.warning(
+                "Matrix Game session creation rejected: runner is busy "
+                "(session_id=%s)",
+                session_id,
+            )
             raise fal.wma.AppError(
                 status_code=503,
                 errors=[
@@ -581,23 +627,36 @@ class MatrixGameApp(
                 retryable=True,
                 billing_units=0,
             )
-        session.defer(self.slot.release)
-        world = WorldSession(self.engine, session)
-        # Deferred cleanups run in reverse: join the thread, cap billing, release the slot.
-        session.defer(world.cap_billing)
-        session.defer(world.stop_and_join)
+        try:
+            stage = "registering session cleanup"
+            session.defer(self.slot.release)
+            world = WorldSession(self.engine, session)
+            # Deferred cleanups run in reverse: join the thread, cap billing, release the slot.
+            session.defer(world.cap_billing)
+            session.defer(world.stop_and_join)
 
-        (
-            servers,
-            _,
-        ) = await fal.wma.RunnerIceConfig.from_bridge().build_ice_servers_async(
-            session.offer.ice_servers, forwarded_status=session.offer.ice_status
-        )
-        track = fal.wma.make_video_queue_track(world.frames, FPS)
-        world.thread.start()
-        return fal.wma.AiortcPeer(
-            session,
-            lambda pc: pc.addTrack(track),
-            rtc_configuration=RTCConfiguration(iceServers=servers),
-            disconnected_grace_seconds=10,
-        )
+            stage = "building ICE servers"
+            (
+                servers,
+                _,
+            ) = await fal.wma.RunnerIceConfig.from_bridge().build_ice_servers_async(
+                session.offer.ice_servers, forwarded_status=session.offer.ice_status
+            )
+            stage = "starting the media stream"
+            track = fal.wma.make_video_queue_track(world.frames, FPS)
+            world.thread.start()
+            peer = fal.wma.AiortcPeer(
+                session,
+                lambda pc: pc.addTrack(track),
+                rtc_configuration=RTCConfiguration(iceServers=servers),
+                disconnected_grace_seconds=10,
+            )
+        except Exception:
+            logger.exception(
+                "Matrix Game session creation failed during %s (session_id=%s)",
+                stage,
+                session_id,
+            )
+            raise
+        logger.info("Matrix Game session created (session_id=%s)", session_id)
+        return peer

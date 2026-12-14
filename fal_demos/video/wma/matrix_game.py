@@ -38,6 +38,7 @@ LATENT_PER_CHUNK = 3  # Upstream "num_frame_per_block".
 FRAMES_PER_CHUNK = 12  # 3 latents decode to 12 frames (9 for the first chunk).
 MAX_LATENT_FRAMES = 360  # Upstream default. About 1437 frames per world.
 SCENE_COUNT = 17  # Images in demo_images/universal at the pinned commit.
+DEFAULT_SCENE = 1
 CAMERA_STEP = 0.1  # Upstream mouse value for one camera step.
 
 COMMANDS = (
@@ -65,7 +66,7 @@ class Setup(BaseModel):
     """Choose the seed image. Accepted once, and restarts the world."""
 
     type: Literal["setup"] = "setup"
-    scene: int = Field(default=0, ge=0, lt=SCENE_COUNT)
+    scene: int = Field(default=DEFAULT_SCENE, ge=0, lt=SCENE_COUNT)
 
 
 class Configured(BaseModel):
@@ -454,7 +455,7 @@ class WorldSession:
         return False
 
     def run(self) -> None:
-        scene, ack = 0, None
+        scene, ack = DEFAULT_SCENE, None
         stage = "world initialization"
         try:
             with self.engine.torch.no_grad():
@@ -575,7 +576,7 @@ class MatrixGameApp(
             self.engine = Engine()
             self.engine.load()
             # Warm the caches and decoder before the first session.
-            world = self.engine.new_world(0)
+            world = self.engine.new_world(DEFAULT_SCENE)
             with self.engine.torch.no_grad():
                 self.engine.step(world, {key: False for key in KEY_ORDER})
             self.slot = fal.wma.SessionSlot()
